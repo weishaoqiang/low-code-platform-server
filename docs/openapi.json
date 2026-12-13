@@ -1,0 +1,172 @@
+{
+  "swagger": "2.0",
+  "info": {
+    "title": "构页平台后台 API",
+    "version": "0.1.0",
+    "description": "邮箱注册和服务端会话。浏览器通过同源 Cookie 携带会话。导入 Apifox 后，将 POST 请求的 Origin 设置为服务端配置的 APP_ORIGIN，并启用 Cookie 管理。"
+  },
+  "basePath": "/",
+  "consumes": ["application/json"],
+  "produces": ["application/json"],
+  "tags": [{ "name": "认证" }],
+  "paths": {
+    "/auth/captcha": {
+      "get": {
+        "tags": ["认证"],
+        "operationId": "getCaptcha",
+        "summary": "获取图形验证码",
+        "description": "返回 SVG 图形验证码，并将会话 Cookie 与答案绑定。验证码 5 分钟内有效且只能使用一次，登录和注册时需回传 captcha 字段。",
+        "produces": ["image/svg+xml"],
+        "parameters": [
+          {
+            "name": "scene",
+            "in": "query",
+            "type": "string",
+            "required": true,
+            "enum": ["login", "register"],
+            "description": "验证码用途，必须与后续登录或注册请求一致。"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "SVG 图形验证码",
+            "headers": { "Set-Cookie": { "type": "string", "description": "绑定验证码的会话 Cookie，登录或注册时需带回。" } },
+            "schema": { "type": "string" }
+          },
+          "400": { "$ref": "#/responses/BadRequest" },
+          "429": { "$ref": "#/responses/RateLimited" }
+        }
+      }
+    },
+    "/auth/register": {
+      "post": {
+        "tags": ["认证"],
+        "operationId": "register",
+        "summary": "注册用户",
+        "description": "注册后通过登录接口建立会话。",
+        "parameters": [
+          { "$ref": "#/parameters/Origin" },
+          { "name": "body", "in": "body", "required": true, "schema": { "$ref": "#/definitions/RegisterRequest" } }
+        ],
+        "responses": {
+          "201": { "description": "注册成功", "schema": { "$ref": "#/definitions/User" } },
+          "400": { "$ref": "#/responses/BadRequest" },
+          "403": { "$ref": "#/responses/ForbiddenOrigin" },
+          "409": { "description": "邮箱已注册", "schema": { "$ref": "#/definitions/Error" } },
+          "429": { "$ref": "#/responses/RateLimited" }
+        }
+      }
+    },
+    "/auth/login": {
+      "post": {
+        "tags": ["认证"],
+        "operationId": "login",
+        "summary": "登录",
+        "parameters": [
+          { "$ref": "#/parameters/Origin" },
+          { "name": "body", "in": "body", "required": true, "schema": { "$ref": "#/definitions/LoginRequest" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "登录成功",
+            "headers": { "Set-Cookie": { "type": "string", "description": "浏览器使用的 HttpOnly 会话 Cookie。" } },
+            "schema": { "$ref": "#/definitions/User" }
+          },
+          "400": { "$ref": "#/responses/BadRequest" },
+          "401": { "description": "邮箱或密码错误", "schema": { "$ref": "#/definitions/Error" } },
+          "403": { "$ref": "#/responses/ForbiddenOrigin" },
+          "429": { "$ref": "#/responses/RateLimited" }
+        }
+      }
+    },
+    "/auth/me": {
+      "get": {
+        "tags": ["认证"],
+        "operationId": "getCurrentUser",
+        "summary": "获取当前用户",
+        "description": "前端应用启动时调用，使用会话 Cookie 恢复登录状态。",
+        "responses": {
+          "200": { "description": "当前用户", "schema": { "$ref": "#/definitions/User" } },
+          "401": { "description": "会话缺失、过期或已撤销", "schema": { "$ref": "#/definitions/Error" } }
+        }
+      }
+    },
+    "/auth/logout": {
+      "post": {
+        "tags": ["认证"],
+        "operationId": "logout",
+        "summary": "退出当前会话",
+        "parameters": [{ "$ref": "#/parameters/Origin" }],
+        "responses": {
+          "204": {
+            "description": "当前会话已退出或已失效",
+            "headers": { "Set-Cookie": { "type": "string", "description": "清除会话 Cookie。" } }
+          },
+          "403": { "$ref": "#/responses/ForbiddenOrigin" }
+        }
+      }
+    }
+  },
+  "parameters": {
+    "Origin": {
+      "name": "Origin",
+      "in": "header",
+      "type": "string",
+      "required": true,
+      "description": "浏览器自动添加此头。Apifox 手动设置为 APP_ORIGIN，例如 http://localhost:3000。"
+    }
+  },
+  "responses": {
+    "BadRequest": { "description": "提交的数据无效", "schema": { "$ref": "#/definitions/ValidationError" } },
+    "ForbiddenOrigin": { "description": "Origin 缺失或不匹配", "schema": { "$ref": "#/definitions/Error" } },
+    "RateLimited": { "description": "请求过于频繁", "schema": { "$ref": "#/definitions/Error" } }
+  },
+  "definitions": {
+    "RegisterRequest": {
+      "type": "object",
+      "required": ["email", "password", "captcha"],
+      "additionalProperties": false,
+      "properties": {
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "password": { "type": "string", "format": "password", "minLength": 15, "maxLength": 128 },
+        "captcha": { "type": "string", "minLength": 1, "maxLength": 8, "description": "图形验证码答案，由 /auth/captcha?scene=register 获取。" }
+      }
+    },
+    "LoginRequest": {
+      "type": "object",
+      "required": ["email", "password", "captcha"],
+      "additionalProperties": false,
+      "properties": {
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "password": { "type": "string", "format": "password", "minLength": 1, "maxLength": 128 },
+        "captcha": { "type": "string", "minLength": 1, "maxLength": 8, "description": "图形验证码答案，由 /auth/captcha?scene=login 获取。" }
+      }
+    },
+    "User": {
+      "type": "object",
+      "required": ["userId", "email"],
+      "properties": {
+        "userId": { "type": "string", "format": "uuid", "description": "用户唯一标识" },
+        "email": { "type": "string", "format": "email" }
+      }
+    },
+    "Error": {
+      "type": "object",
+      "required": ["statusCode", "message"],
+      "properties": {
+        "statusCode": { "type": "integer" },
+        "message": { "type": "string" },
+        "error": { "type": "string" }
+      }
+    },
+    "ValidationError": {
+      "type": "object",
+      "required": ["statusCode", "message"],
+      "properties": {
+        "statusCode": { "type": "integer", "enum": [400] },
+        "message": { "type": "array", "items": { "type": "string" } },
+        "error": { "type": "string" }
+      }
+    }
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "name": "no-code-platform-v2-server",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@11.25.0",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "build": "prisma generate && tsc -p tsconfig.json",
+    "db:migrate": "prisma migrate deploy",
+    "start": "node dist/main.js",
+    "test": "pnpm build && node --test test/auth.e2e.cjs"
+  },
+  "dependencies": {
+    "@nestjs/common": "^11.1.0",
+    "@nestjs/core": "^11.1.0",
+    "@nestjs/platform-express": "^11.1.0",
+    "@node-rs/argon2": "^2.0.2",
+    "@prisma/adapter-pg": "~7.10.0",
+    "@prisma/client": "~7.10.0",
+    "class-transformer": "^0.5.1",
+    "class-validator": "^0.15.1",
+    "connect-pg-simple": "^10.0.0",
+    "dotenv": "^17.2.0",
+    "express-session": "^1.18.2",
+    "pg": "^8.16.0",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2"
+  },
+  "devDependencies": {
+    "@types/connect-pg-simple": "^7.0.3",
+    "@types/express": "^5.0.0",
+    "@types/express-session": "^1.18.0",
+    "@types/node": "^24.0.0",
+    "@types/pg": "^8.15.0",
+    "prisma": "~7.10.0",
+    "typescript": "~5.9.3"
+  }
+}
