@@ -8,7 +8,7 @@
     "build": "prisma generate && tsc -p tsconfig.json",
     "db:migrate": "prisma migrate deploy",
     "start": "node dist/main.js",
-    "test": "pnpm build && node --test test/auth.e2e.cjs"
+    "test": "pnpm build && node --test test/auth.e2e.cjs test/projects.e2e.cjs"
   },
   "dependencies": {
     "@nestjs/common": "^11.1.0",

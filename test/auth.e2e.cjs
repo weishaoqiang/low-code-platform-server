@@ -52,12 +52,22 @@ test('邮箱注册和 PostgreSQL 会话', async (t) => {
     const setCookie = response.headers.get('set-cookie');
     const cookie = setCookie ? setCookie.split(';')[0] : sessionCookie;
     assert.ok(cookie, '验证码接口应建立会话 Cookie');
-    const { rows } = await pool.query(
-      "SELECT sess->'captcha'->>'code' AS code FROM sessions WHERE sid = $1",
-      [sidFromCookie(cookie)],
-    );
-    assert.ok(rows[0]?.code, '验证码应写入服务端会话');
-    return { code: rows[0].code, sessionCookie: cookie };
+    // express-session 在响应结束后异步落库，这里短暂轮询，避免读到尚未写入的会话。
+    const sid = sidFromCookie(cookie);
+    let code;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      const { rows } = await pool.query(
+        "SELECT sess->'captcha'->>'code' AS code FROM sessions WHERE sid = $1",
+        [sid],
+      );
+      if (rows[0]?.code) {
+        code = rows[0].code;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.ok(code, '验证码应写入服务端会话');
+    return { code, sessionCookie: cookie };
   }
 
   async function register(body = credentials, sessionCookie) {

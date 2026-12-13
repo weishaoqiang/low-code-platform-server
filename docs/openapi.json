@@ -3,12 +3,12 @@
   "info": {
     "title": "构页平台后台 API",
     "version": "0.1.0",
-    "description": "邮箱注册和服务端会话。浏览器通过同源 Cookie 携带会话。导入 Apifox 后，将 POST 请求的 Origin 设置为服务端配置的 APP_ORIGIN，并启用 Cookie 管理。"
+    "description": "邮箱注册、图形验证码和服务端会话。浏览器通过同源 Cookie 携带会话。导入 Apifox 后，将 POST 请求的 Origin 设置为服务端配置的 APP_ORIGIN，并启用 Cookie 管理；登录和注册前先调用验证码接口并保留其会话 Cookie。"
   },
   "basePath": "/",
   "consumes": ["application/json"],
   "produces": ["application/json"],
-  "tags": [{ "name": "认证" }],
+  "tags": [{ "name": "认证" }, { "name": "项目" }],
   "paths": {
     "/auth/captcha": {
       "get": {
@@ -33,7 +33,7 @@
             "headers": { "Set-Cookie": { "type": "string", "description": "绑定验证码的会话 Cookie，登录或注册时需带回。" } },
             "schema": { "type": "string" }
           },
-          "400": { "$ref": "#/responses/BadRequest" },
+          "400": { "description": "scene 缺失或不合法", "schema": { "$ref": "#/definitions/Error" } },
           "429": { "$ref": "#/responses/RateLimited" }
         }
       }
@@ -43,7 +43,7 @@
         "tags": ["认证"],
         "operationId": "register",
         "summary": "注册用户",
-        "description": "注册后通过登录接口建立会话。",
+        "description": "注册前先调用 GET /auth/captcha?scene=register 获取验证码，携带其会话 Cookie 提交；注册后通过登录接口建立会话。",
         "parameters": [
           { "$ref": "#/parameters/Origin" },
           { "name": "body", "in": "body", "required": true, "schema": { "$ref": "#/definitions/RegisterRequest" } }
@@ -62,6 +62,7 @@
         "tags": ["认证"],
         "operationId": "login",
         "summary": "登录",
+        "description": "登录前先调用 GET /auth/captcha?scene=login 获取验证码，携带其会话 Cookie 提交。",
         "parameters": [
           { "$ref": "#/parameters/Origin" },
           { "name": "body", "in": "body", "required": true, "schema": { "$ref": "#/definitions/LoginRequest" } }
@@ -105,6 +106,181 @@
           "403": { "$ref": "#/responses/ForbiddenOrigin" }
         }
       }
+    },
+    "/projects": {
+      "get": {
+        "tags": ["项目"],
+        "operationId": "listProjects",
+        "summary": "项目列表",
+        "description": "返回当前用户的项目摘要，不包含 document。view=recent 固定返回最近更新的 20 条，忽略 page 和 pageSize。",
+        "parameters": [
+          { "name": "view", "in": "query", "type": "string", "enum": ["all", "recent", "favorites", "trash"], "default": "all", "description": "侧栏分类。" },
+          { "name": "keyword", "in": "query", "type": "string", "maxLength": 80, "description": "按名称或描述模糊搜索。" },
+          { "name": "sort", "in": "query", "type": "string", "enum": ["updatedAt", "createdAt", "name"], "default": "updatedAt", "description": "recent 和 trash 使用固定排序。" },
+          { "name": "order", "in": "query", "type": "string", "enum": ["asc", "desc"], "default": "desc" },
+          { "name": "page", "in": "query", "type": "integer", "minimum": 1, "default": 1 },
+          { "name": "pageSize", "in": "query", "type": "integer", "minimum": 1, "maximum": 100, "default": 24 }
+        ],
+        "responses": {
+          "200": { "description": "项目列表", "schema": { "$ref": "#/definitions/ProjectList" } },
+          "400": { "$ref": "#/responses/BadRequest" },
+          "401": { "$ref": "#/responses/Unauthorized" }
+        }
+      },
+      "post": {
+        "tags": ["项目"],
+        "operationId": "createProject",
+        "summary": "新建或导入项目",
+        "description": "后端生成新的 projectId，并强制 document.id、document.name 与项目一致。",
+        "parameters": [
+          { "$ref": "#/parameters/Origin" },
+          { "name": "body", "in": "body", "required": true, "schema": { "$ref": "#/definitions/CreateProjectRequest" } }
+        ],
+        "responses": {
+          "201": { "description": "创建成功", "schema": { "$ref": "#/definitions/ProjectDetail" } },
+          "400": { "$ref": "#/responses/BadRequest" },
+          "401": { "$ref": "#/responses/Unauthorized" },
+          "403": { "$ref": "#/responses/ForbiddenOrigin" },
+          "413": { "$ref": "#/responses/PayloadTooLarge" }
+        }
+      }
+    },
+    "/projects/stats": {
+      "get": {
+        "tags": ["项目"],
+        "operationId": "getProjectStats",
+        "summary": "项目数量统计",
+        "responses": {
+          "200": { "description": "各视图数量", "schema": { "$ref": "#/definitions/ProjectStats" } },
+          "401": { "$ref": "#/responses/Unauthorized" }
+        }
+      }
+    },
+    "/projects/{projectId}": {
+      "get": {
+        "tags": ["项目"],
+        "operationId": "getProject",
+        "summary": "获取项目详情",
+        "description": "返回完整 document。项目不存在、已删除或不属于当前用户时统一返回 404。",
+        "parameters": [{ "$ref": "#/parameters/ProjectId" }],
+        "responses": {
+          "200": { "description": "项目详情", "schema": { "$ref": "#/definitions/ProjectDetail" } },
+          "401": { "$ref": "#/responses/Unauthorized" },
+          "404": { "$ref": "#/responses/NotFound" }
+        }
+      },
+      "patch": {
+        "tags": ["项目"],
+        "operationId": "updateProject",
+        "summary": "重命名、改描述或收藏",
+        "description": "至少传一个字段。重命名会递增 version，让旧编辑器保存时得到 409。",
+        "parameters": [
+          { "$ref": "#/parameters/ProjectId" },
+          { "$ref": "#/parameters/Origin" },
+          { "name": "body", "in": "body", "required": true, "schema": { "$ref": "#/definitions/UpdateProjectRequest" } }
+        ],
+        "responses": {
+          "200": { "description": "更新后的项目摘要", "schema": { "$ref": "#/definitions/ProjectSummary" } },
+          "400": { "$ref": "#/responses/BadRequest" },
+          "401": { "$ref": "#/responses/Unauthorized" },
+          "403": { "$ref": "#/responses/ForbiddenOrigin" },
+          "404": { "$ref": "#/responses/NotFound" }
+        }
+      },
+      "delete": {
+        "tags": ["项目"],
+        "operationId": "deleteProject",
+        "summary": "移入回收站",
+        "description": "重复删除已删除项目仍返回 204。",
+        "parameters": [
+          { "$ref": "#/parameters/ProjectId" },
+          { "$ref": "#/parameters/Origin" }
+        ],
+        "responses": {
+          "204": { "description": "已移入回收站或已在回收站" },
+          "401": { "$ref": "#/responses/Unauthorized" },
+          "403": { "$ref": "#/responses/ForbiddenOrigin" },
+          "404": { "$ref": "#/responses/NotFound" }
+        }
+      }
+    },
+    "/projects/{projectId}/document": {
+      "put": {
+        "tags": ["项目"],
+        "operationId": "saveProjectDocument",
+        "summary": "保存项目文档",
+        "description": "使用 baseVersion 做乐观锁。document.id 必须等于路径中的 projectId，服务端会强制 document.name 与项目名一致。",
+        "parameters": [
+          { "$ref": "#/parameters/ProjectId" },
+          { "$ref": "#/parameters/Origin" },
+          { "name": "body", "in": "body", "required": true, "schema": { "$ref": "#/definitions/SaveProjectDocumentRequest" } }
+        ],
+        "responses": {
+          "200": { "description": "保存成功", "schema": { "$ref": "#/definitions/SaveProjectDocumentResult" } },
+          "400": { "$ref": "#/responses/BadRequest" },
+          "401": { "$ref": "#/responses/Unauthorized" },
+          "403": { "$ref": "#/responses/ForbiddenOrigin" },
+          "404": { "$ref": "#/responses/NotFound" },
+          "409": { "$ref": "#/responses/Conflict" },
+          "413": { "$ref": "#/responses/PayloadTooLarge" }
+        }
+      }
+    },
+    "/projects/{projectId}/duplicate": {
+      "post": {
+        "tags": ["项目"],
+        "operationId": "duplicateProject",
+        "summary": "复制项目",
+        "description": "生成新 projectId；不传 name 时使用“原名称 副本”，超过 80 个字符会截断。",
+        "parameters": [
+          { "$ref": "#/parameters/ProjectId" },
+          { "$ref": "#/parameters/Origin" },
+          { "name": "body", "in": "body", "required": true, "schema": { "$ref": "#/definitions/DuplicateProjectRequest" } }
+        ],
+        "responses": {
+          "201": { "description": "复制成功", "schema": { "$ref": "#/definitions/ProjectDetail" } },
+          "400": { "$ref": "#/responses/BadRequest" },
+          "401": { "$ref": "#/responses/Unauthorized" },
+          "403": { "$ref": "#/responses/ForbiddenOrigin" },
+          "404": { "$ref": "#/responses/NotFound" }
+        }
+      }
+    },
+    "/projects/{projectId}/restore": {
+      "post": {
+        "tags": ["项目"],
+        "operationId": "restoreProject",
+        "summary": "从回收站恢复",
+        "parameters": [
+          { "$ref": "#/parameters/ProjectId" },
+          { "$ref": "#/parameters/Origin" }
+        ],
+        "responses": {
+          "204": { "description": "已恢复" },
+          "401": { "$ref": "#/responses/Unauthorized" },
+          "403": { "$ref": "#/responses/ForbiddenOrigin" },
+          "404": { "$ref": "#/responses/NotFound" }
+        }
+      }
+    },
+    "/projects/{projectId}/permanent": {
+      "delete": {
+        "tags": ["项目"],
+        "operationId": "permanentlyDeleteProject",
+        "summary": "彻底删除",
+        "description": "仅允许删除回收站中的项目，否则返回 409。",
+        "parameters": [
+          { "$ref": "#/parameters/ProjectId" },
+          { "$ref": "#/parameters/Origin" }
+        ],
+        "responses": {
+          "204": { "description": "已彻底删除" },
+          "401": { "$ref": "#/responses/Unauthorized" },
+          "403": { "$ref": "#/responses/ForbiddenOrigin" },
+          "404": { "$ref": "#/responses/NotFound" },
+          "409": { "$ref": "#/responses/Conflict" }
+        }
+      }
     }
   },
   "parameters": {
@@ -114,11 +290,23 @@
       "type": "string",
       "required": true,
       "description": "浏览器自动添加此头。Apifox 手动设置为 APP_ORIGIN，例如 http://localhost:3000。"
+    },
+    "ProjectId": {
+      "name": "projectId",
+      "in": "path",
+      "type": "string",
+      "format": "uuid",
+      "required": true,
+      "description": "项目 ID。"
     }
   },
   "responses": {
     "BadRequest": { "description": "提交的数据无效", "schema": { "$ref": "#/definitions/ValidationError" } },
+    "Unauthorized": { "description": "未登录或会话失效", "schema": { "$ref": "#/definitions/Error" } },
     "ForbiddenOrigin": { "description": "Origin 缺失或不匹配", "schema": { "$ref": "#/definitions/Error" } },
+    "NotFound": { "description": "资源不存在、已删除或无权限", "schema": { "$ref": "#/definitions/Error" } },
+    "Conflict": { "description": "版本冲突或状态不允许", "schema": { "$ref": "#/definitions/Error" } },
+    "PayloadTooLarge": { "description": "请求体超过 5MB", "schema": { "$ref": "#/definitions/Error" } },
     "RateLimited": { "description": "请求过于频繁", "schema": { "$ref": "#/definitions/Error" } }
   },
   "definitions": {
@@ -128,7 +316,7 @@
       "additionalProperties": false,
       "properties": {
         "email": { "type": "string", "format": "email", "maxLength": 254 },
-        "password": { "type": "string", "format": "password", "minLength": 15, "maxLength": 128 },
+        "password": { "type": "string", "format": "password", "minLength": 1, "maxLength": 128 },
         "captcha": { "type": "string", "minLength": 1, "maxLength": 8, "description": "图形验证码答案，由 /auth/captcha?scene=register 获取。" }
       }
     },
@@ -148,6 +336,98 @@
       "properties": {
         "userId": { "type": "string", "format": "uuid", "description": "用户唯一标识" },
         "email": { "type": "string", "format": "email" }
+      }
+    },
+    "ProjectSummary": {
+      "type": "object",
+      "required": ["id", "name", "description", "coverUrl", "pageCount", "isFavorite", "createdAt", "updatedAt", "deletedAt"],
+      "properties": {
+        "id": { "type": "string", "format": "uuid" },
+        "name": { "type": "string", "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 500, "x-nullable": true },
+        "coverUrl": { "type": "string", "x-nullable": true },
+        "pageCount": { "type": "integer", "minimum": 0 },
+        "isFavorite": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "deletedAt": { "type": "string", "format": "date-time", "x-nullable": true }
+      }
+    },
+    "ProjectDetail": {
+      "allOf": [
+        { "$ref": "#/definitions/ProjectSummary" },
+        {
+          "type": "object",
+          "required": ["version", "document"],
+          "properties": {
+            "version": { "type": "integer", "minimum": 1 },
+            "document": { "type": "object", "description": "完整项目 JSON，id 和 name 始终与项目一致。" }
+          }
+        }
+      ]
+    },
+    "ProjectList": {
+      "type": "object",
+      "required": ["items", "total", "page", "pageSize"],
+      "properties": {
+        "items": { "type": "array", "items": { "$ref": "#/definitions/ProjectSummary" } },
+        "total": { "type": "integer", "minimum": 0 },
+        "page": { "type": "integer", "minimum": 1 },
+        "pageSize": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "ProjectStats": {
+      "type": "object",
+      "required": ["all", "favorites", "trash"],
+      "properties": {
+        "all": { "type": "integer", "minimum": 0 },
+        "favorites": { "type": "integer", "minimum": 0 },
+        "trash": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "CreateProjectRequest": {
+      "type": "object",
+      "required": ["name", "document"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 500, "description": "空字符串按 null 保存。" },
+        "document": { "type": "object", "description": "完整项目 JSON；pages 存在时必须是数组。" }
+      }
+    },
+    "SaveProjectDocumentRequest": {
+      "type": "object",
+      "required": ["document", "baseVersion"],
+      "additionalProperties": false,
+      "properties": {
+        "document": { "type": "object", "description": "document.id 必须等于路径中的 projectId。" },
+        "baseVersion": { "type": "integer", "minimum": 1, "description": "客户端当前版本号，用于乐观锁。" }
+      }
+    },
+    "SaveProjectDocumentResult": {
+      "type": "object",
+      "required": ["version", "updatedAt", "pageCount"],
+      "properties": {
+        "version": { "type": "integer", "minimum": 2 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "pageCount": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "UpdateProjectRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "至少传一个字段。",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 500 },
+        "isFavorite": { "type": "boolean" }
+      }
+    },
+    "DuplicateProjectRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 80, "description": "不传时使用“原名称 副本”。" }
       }
     },
     "Error": {

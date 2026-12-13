@@ -14,10 +14,12 @@ const captchaTtlMs = 5 * 60_000;
 const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 export function parseCaptchaScene(value: string | undefined): CaptchaScene {
-  if (value === 'login' || value === 'register') {
-    return value;
+  // 允许大小写和首尾空格差异，但必须明确是登录还是注册场景。
+  const scene = value?.trim().toLowerCase();
+  if (scene === 'login' || scene === 'register') {
+    return scene;
   }
-  throw new BadRequestException('验证码场景无效');
+  throw new BadRequestException('验证码场景无效，scene 必须为 login 或 register');
 }
 
 @Injectable()

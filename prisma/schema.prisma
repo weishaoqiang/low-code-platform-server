@@ -9,12 +9,34 @@ datasource db {
 }
 
 model User {
-  userId       String   @id @default(uuid()) @map("user_id") @db.Uuid
-  email        String   @unique @db.VarChar(254)
-  passwordHash String   @map("password_hash")
-  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  userId       String    @id @default(uuid()) @map("user_id") @db.Uuid
+  email        String    @unique @db.VarChar(254)
+  passwordHash String    @map("password_hash")
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  projects     Project[]
 
   @@map("users")
+}
+
+/// 用户项目：document 保存完整项目 JSON，列表只读取摘要字段。
+model Project {
+  projectId   String    @id @default(uuid()) @map("project_id") @db.Uuid
+  ownerId     String    @map("owner_id") @db.Uuid
+  name        String    @db.VarChar(80)
+  description String?   @db.VarChar(500)
+  document    Json
+  pageCount   Int       @default(0) @map("page_count")
+  coverUrl    String?   @map("cover_url") @db.VarChar(2048)
+  isFavorite  Boolean   @default(false) @map("is_favorite")
+  version     Int       @default(1)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
+  owner       User      @relation(fields: [ownerId], references: [userId], onDelete: Cascade)
+
+  @@index([ownerId, deletedAt, updatedAt])
+  @@index([ownerId, isFavorite])
+  @@map("projects")
 }
 
 model Session {

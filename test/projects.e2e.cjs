@@ -1,0 +1,343 @@
+const assert = require('node:assert/strict');
+const { randomBytes, randomUUID } = require('node:crypto');
+const { test } = require('node:test');
+const { Pool } = require('pg');
+const { createApp } = require('../dist/app');
+
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+test('项目管理接口', async (t) => {
+  assert.ok(process.env.TEST_DATABASE_URL, '请使用已执行迁移的独立测试数据库设置 TEST_DATABASE_URL');
+  const origin = 'http://localhost:3000';
+  process.env.DATABASE_URL = process.env.TEST_DATABASE_URL;
+  process.env.APP_ORIGIN = origin;
+  process.env.SESSION_SECRET = randomBytes(32).toString('hex');
+  process.env.SESSION_IDLE_MINUTES = '30';
+  process.env.SESSION_MAX_HOURS = '24';
+  process.env.NODE_ENV = 'test';
+  process.env.TRUST_PROXY_HOPS = '0';
+
+  const pool = new Pool({ connectionString: process.env.TEST_DATABASE_URL });
+  const app = await createApp();
+  await app.listen(0, '127.0.0.1');
+  const address = await app.getUrl();
+  const emails = [];
+
+  t.after(async () => {
+    await app.close();
+    if (emails.length > 0) {
+      await pool.query('DELETE FROM users WHERE email = ANY($1)', [emails]);
+    }
+    await pool.end();
+  });
+
+  /** 统一拼接请求地址并携带 Origin 与 Cookie。 */
+  function api(path, { method = 'GET', body, cookie, requestOrigin = origin } = {}) {
+    const headers = {};
+    if (requestOrigin) headers.Origin = requestOrigin;
+    if (cookie) headers.Cookie = cookie;
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    return fetch(`${address}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  }
+
+  function sidFromCookie(sessionCookie) {
+    const value = decodeURIComponent(sessionCookie.slice(sessionCookie.indexOf('=') + 1));
+    return value.slice(2).split('.')[0];
+  }
+
+  /** 获取验证码并从服务端会话中读出答案。 */
+  async function fetchCaptcha(scene, sessionCookie) {
+    const response = await api(`/auth/captcha?scene=${scene}`, { cookie: sessionCookie });
+    assert.equal(response.status, 200);
+    const setCookie = response.headers.get('set-cookie');
+    const cookie = setCookie ? setCookie.split(';')[0] : sessionCookie;
+    assert.ok(cookie, '验证码接口应建立会话 Cookie');
+    // express-session 在响应结束后异步落库，这里短暂轮询，避免读到尚未写入的会话。
+    const sid = sidFromCookie(cookie);
+    let code;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      const { rows } = await pool.query(
+        "SELECT sess->'captcha'->>'code' AS code FROM sessions WHERE sid = $1",
+        [sid],
+      );
+      if (rows[0]?.code) {
+        code = rows[0].code;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.ok(code, '验证码应写入服务端会话');
+    return { code, cookie };
+  }
+
+  /** 注册后登录，返回可用的会话 Cookie。 */
+  async function registerAndLogin(email) {
+    const password = 'test-password-long-enough';
+    const registerCaptcha = await fetchCaptcha('register');
+    let response = await api('/auth/register', {
+      method: 'POST',
+      body: { email, password, captcha: registerCaptcha.code },
+      cookie: registerCaptcha.cookie,
+    });
+    assert.equal(response.status, 201);
+    emails.push(email);
+
+    const loginCaptcha = await fetchCaptcha('login', registerCaptcha.cookie);
+    response = await api('/auth/login', {
+      method: 'POST',
+      body: { email, password, captcha: loginCaptcha.code },
+      cookie: loginCaptcha.cookie,
+    });
+    assert.equal(response.status, 200);
+    const setCookie = response.headers.get('set-cookie');
+    assert.ok(setCookie, '登录成功应返回会话 Cookie');
+    const loginCookie = setCookie.split(';')[0];
+    // 登录会轮换会话 ID，等待新会话落库后再继续，避免后续请求随机 401。
+    const loginSid = sidFromCookie(loginCookie);
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      const { rows } = await pool.query(
+        "SELECT sess->>'userId' AS user_id FROM sessions WHERE sid = $1",
+        [loginSid],
+      );
+      if (rows[0]?.user_id) {
+        return loginCookie;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    throw new Error('登录会话未写入数据库');
+  }
+
+  let cookieA;
+  let cookieB;
+  let projectId;
+  let secondProjectId;
+
+  await t.test('未登录访问项目接口返回 401', async () => {
+    const response = await api('/projects');
+    assert.equal(response.status, 401);
+  });
+
+  await t.test('准备两个已登录用户', async () => {
+    cookieA = await registerAndLogin(`projects-a-${randomUUID()}@example.com`);
+    cookieB = await registerAndLogin(`projects-b-${randomUUID()}@example.com`);
+  });
+
+  await t.test('创建项目时强制文档 ID 与名称', async () => {
+    const response = await api('/projects', {
+      method: 'POST',
+      cookie: cookieA,
+      body: {
+        name: '官网改版',
+        description: '企业官网项目',
+        document: { id: 'temporary-id', name: '旧名字', pages: [{ id: 'p1' }, { id: 'p2' }] },
+      },
+    });
+    assert.equal(response.status, 201);
+    const project = await response.json();
+    projectId = project.id;
+    assert.match(project.id, uuidPattern);
+    assert.equal(project.version, 1);
+    assert.equal(project.pageCount, 2);
+    assert.equal(project.document.id, project.id);
+    assert.equal(project.document.name, '官网改版');
+    assert.equal(project.deletedAt, null);
+
+    const second = await api('/projects', {
+      method: 'POST',
+      cookie: cookieA,
+      body: { name: '活动页', description: '双十一活动', document: { pages: [{ id: 'p1' }] } },
+    });
+    assert.equal(second.status, 201);
+    secondProjectId = (await second.json()).id;
+  });
+
+  await t.test('用户只能访问自己的项目', async () => {
+    const otherDetail = await api(`/projects/${projectId}`, { cookie: cookieB });
+    assert.equal(otherDetail.status, 404);
+
+    const otherList = await (await api('/projects', { cookie: cookieB })).json();
+    assert.equal(otherList.total, 0);
+    assert.deepEqual(otherList.items, []);
+  });
+
+  await t.test('列表只返回摘要且支持搜索', async () => {
+    const response = await api('/projects', { cookie: cookieA });
+    assert.equal(response.status, 200);
+    const list = await response.json();
+    assert.equal(list.total, 2);
+    assert.equal(list.items.some((item) => 'document' in item), false);
+
+    const byName = await (await api(`/projects?keyword=${encodeURIComponent('官网')}`, { cookie: cookieA })).json();
+    assert.deepEqual(byName.items.map((item) => item.id), [projectId]);
+
+    const byDescription = await (await api(`/projects?keyword=${encodeURIComponent('双十一')}`, { cookie: cookieA })).json();
+    assert.deepEqual(byDescription.items.map((item) => item.id), [secondProjectId]);
+  });
+
+  await t.test('收藏视图与统计', async () => {
+    const response = await api(`/projects/${projectId}`, {
+      method: 'PATCH',
+      cookie: cookieA,
+      body: { isFavorite: true },
+    });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).isFavorite, true);
+
+    const favorites = await (await api('/projects?view=favorites', { cookie: cookieA })).json();
+    assert.deepEqual(favorites.items.map((item) => item.id), [projectId]);
+
+    const stats = await (await api('/projects/stats', { cookie: cookieA })).json();
+    assert.deepEqual(stats, { all: 2, favorites: 1, trash: 0 });
+  });
+
+  await t.test('重命名递增版本并同步文档名称', async () => {
+    const response = await api(`/projects/${projectId}`, {
+      method: 'PATCH',
+      cookie: cookieA,
+      body: { name: '官网改版 2026' },
+    });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).name, '官网改版 2026');
+
+    const detail = await (await api(`/projects/${projectId}`, { cookie: cookieA })).json();
+    assert.equal(detail.version, 2);
+    assert.equal(detail.document.name, '官网改版 2026');
+  });
+
+  await t.test('保存文档自增版本并拒绝旧版本', async () => {
+    let detail = await (await api(`/projects/${projectId}`, { cookie: cookieA })).json();
+    const baseVersion = detail.version;
+
+    const response = await api(`/projects/${projectId}/document`, {
+      method: 'PUT',
+      cookie: cookieA,
+      body: {
+        document: { ...detail.document, pages: [{ id: 'p1' }, { id: 'p2' }, { id: 'p3' }] },
+        baseVersion,
+      },
+    });
+    assert.equal(response.status, 200);
+    const saved = await response.json();
+    assert.equal(saved.version, baseVersion + 1);
+    assert.equal(saved.pageCount, 3);
+
+    const conflict = await api(`/projects/${projectId}/document`, {
+      method: 'PUT',
+      cookie: cookieA,
+      body: { document: detail.document, baseVersion },
+    });
+    assert.equal(conflict.status, 409);
+
+    const mismatch = await api(`/projects/${projectId}/document`, {
+      method: 'PUT',
+      cookie: cookieA,
+      body: { document: { ...detail.document, id: randomUUID() }, baseVersion: baseVersion + 1 },
+    });
+    assert.equal(mismatch.status, 400);
+  });
+
+  await t.test('保存时使用项目行名称覆盖文档名称', async () => {
+    const detail = await (await api(`/projects/${projectId}`, { cookie: cookieA })).json();
+    const response = await api(`/projects/${projectId}/document`, {
+      method: 'PUT',
+      cookie: cookieA,
+      body: { document: { ...detail.document, name: '伪造名称' }, baseVersion: detail.version },
+    });
+    assert.equal(response.status, 200);
+
+    const refreshed = await (await api(`/projects/${projectId}`, { cookie: cookieA })).json();
+    assert.equal(refreshed.document.name, '官网改版 2026');
+  });
+
+  await t.test('复制项目生成独立副本', async () => {
+    const original = await (await api(`/projects/${projectId}`, { cookie: cookieA })).json();
+    const response = await api(`/projects/${projectId}/duplicate`, {
+      method: 'POST',
+      cookie: cookieA,
+      body: {},
+    });
+    assert.equal(response.status, 201);
+    const copy = await response.json();
+    assert.notEqual(copy.id, projectId);
+    assert.equal(copy.name, '官网改版 2026 副本');
+    assert.equal(copy.document.id, copy.id);
+    assert.equal(copy.document.name, copy.name);
+    assert.deepEqual(copy.document.pages, original.document.pages);
+
+    const saveCopy = await api(`/projects/${copy.id}/document`, {
+      method: 'PUT',
+      cookie: cookieA,
+      body: { document: { ...copy.document, pages: [] }, baseVersion: copy.version },
+    });
+    assert.equal(saveCopy.status, 200);
+
+    const refreshedOriginal = await (await api(`/projects/${projectId}`, { cookie: cookieA })).json();
+    assert.equal(refreshedOriginal.pageCount, original.pageCount);
+    assert.deepEqual(refreshedOriginal.document.pages, original.document.pages);
+  });
+
+  await t.test('回收站软删除、恢复与幂等删除', async () => {
+    const remove = await api(`/projects/${secondProjectId}`, { method: 'DELETE', cookie: cookieA });
+    assert.equal(remove.status, 204);
+
+    const removeAgain = await api(`/projects/${secondProjectId}`, { method: 'DELETE', cookie: cookieA });
+    assert.equal(removeAgain.status, 204, '重复删除应保持幂等');
+
+    const all = await (await api('/projects', { cookie: cookieA })).json();
+    assert.equal(all.items.some((item) => item.id === secondProjectId), false);
+
+    const trash = await (await api('/projects?view=trash', { cookie: cookieA })).json();
+    assert.deepEqual(trash.items.map((item) => item.id), [secondProjectId]);
+
+    const restore = await api(`/projects/${secondProjectId}/restore`, { method: 'POST', cookie: cookieA });
+    assert.equal(restore.status, 204);
+
+    const restored = await (await api('/projects?view=trash', { cookie: cookieA })).json();
+    assert.equal(restored.total, 0);
+  });
+
+  await t.test('彻底删除仅允许回收站项目', async () => {
+    const conflict = await api(`/projects/${secondProjectId}/permanent`, {
+      method: 'DELETE',
+      cookie: cookieA,
+    });
+    assert.equal(conflict.status, 409);
+
+    await api(`/projects/${secondProjectId}`, { method: 'DELETE', cookie: cookieA });
+    const permanent = await api(`/projects/${secondProjectId}/permanent`, {
+      method: 'DELETE',
+      cookie: cookieA,
+    });
+    assert.equal(permanent.status, 204);
+    assert.equal((await api(`/projects/${secondProjectId}`, { cookie: cookieA })).status, 404);
+
+    const again = await api(`/projects/${secondProjectId}/permanent`, {
+      method: 'DELETE',
+      cookie: cookieA,
+    });
+    assert.equal(again.status, 404);
+  });
+
+  await t.test('非法项目 ID 返回 400', async () => {
+    const response = await api('/projects/not-a-uuid', { cookie: cookieA });
+    assert.equal(response.status, 400);
+  });
+
+  await t.test('超过 5MB 的文档返回 413', async () => {
+    const response = await api('/projects', {
+      method: 'POST',
+      cookie: cookieA,
+      body: {
+        name: '超大项目',
+        document: { pages: [], blob: 'x'.repeat(5 * 1024 * 1024) },
+      },
+    });
+    assert.equal(response.status, 413);
+    const body = await response.json();
+    assert.equal(body.statusCode, 413);
+  });
+});

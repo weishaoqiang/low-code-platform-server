@@ -2,23 +2,38 @@ import 'reflect-metadata';
 import { Module, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
-import type { NextFunction, Request, Response } from 'express';
+import type { ErrorRequestHandler, NextFunction, Request, Response } from 'express';
 import session from 'express-session';
 import { AppConfig, AppConfigModule } from './appConfig';
 import { AuthModule } from './auth/authModule';
 import { AuthSessionStore, sessionCookieName, sessionCookieOptions } from './auth/authSession';
+import { ProjectsModule } from './projects/projectsModule';
 
-@Module({ imports: [AppConfigModule, AuthModule] })
+@Module({ imports: [AppConfigModule, AuthModule, ProjectsModule] })
 class AppModule {}
 
 const safeMethods = new Set(['GET', 'HEAD', 'OPTIONS']);
+/** 项目文档包含完整页面结构，单独放宽 JSON 请求体上限。 */
+const jsonBodyLimit = '5mb';
 
 export async function createApp(): Promise<NestExpressApplication> {
-  const app = await NestFactory.create<NestExpressApplication>(AppModule, { abortOnError: false });
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
+    abortOnError: false,
+    bodyParser: false,
+  });
   const config = app.get(AppConfig);
 
   app.set('trust proxy', config.trustProxyHops);
   app.disable('x-powered-by');
+  app.useBodyParser('json', { limit: jsonBodyLimit });
+  // body-parser 的超限错误不是 HttpException，需要显式转换成 413。
+  app.use(((error: unknown, _request: Request, response: Response, next: NextFunction) => {
+    if (isPayloadTooLarge(error)) {
+      response.status(413).json({ statusCode: 413, message: '项目文档超过大小限制' });
+      return;
+    }
+    next(error);
+  }) as ErrorRequestHandler);
   app.use('/auth', (_request: Request, response: Response, next: NextFunction) => {
     response.setHeader('Cache-Control', 'no-store');
     next();
@@ -47,4 +62,13 @@ export async function createApp(): Promise<NestExpressApplication> {
   }));
 
   return app;
+}
+
+/** 识别 body-parser 抛出的请求体超限错误。 */
+function isPayloadTooLarge(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) {
+    return false;
+  }
+  const { type, status } = error as { type?: unknown; status?: unknown };
+  return type === 'entity.too.large' || status === 413;
 }

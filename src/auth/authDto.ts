@@ -16,8 +16,9 @@ class CaptchaDto extends EmailDto {
 }
 
 export class RegisterDto extends CaptchaDto {
+  // 不限制最小强度，仅保留 128 字符上限，避免超长密码拖慢 argon2 校验。
   @IsString({ message: '密码必须是字符串' })
-  @Length(15, 128, { message: '密码长度应为 15–128 个字符' })
+  @Length(1, 128, { message: '请输入密码，最多 128 个字符' })
   password!: string;
 }
 
