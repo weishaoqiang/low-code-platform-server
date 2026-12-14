@@ -6,6 +6,28 @@ const { createApp } = require('../dist/app');
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/** 构造结构合法的页面，避免用例依赖具体业务组件。 */
+function makePage(index = 0) {
+  return {
+    id: randomUUID(),
+    name: `页面${index + 1}`,
+    position: { x: 0, y: index * 100 },
+    root: { id: randomUUID(), kind: 'free', name: '页面根容器', props: {}, children: [] },
+  };
+}
+
+/** 构造结构合法的项目文档。 */
+function makeDocument(overrides = {}) {
+  return {
+    version: 1,
+    id: randomUUID(),
+    name: '测试项目',
+    folders: [],
+    pages: [makePage()],
+    ...overrides,
+  };
+}
+
 test('项目管理接口', async (t) => {
   assert.ok(process.env.TEST_DATABASE_URL, '请使用已执行迁移的独立测试数据库设置 TEST_DATABASE_URL');
   const origin = 'http://localhost:3000';
@@ -133,7 +155,7 @@ test('项目管理接口', async (t) => {
       body: {
         name: '官网改版',
         description: '企业官网项目',
-        document: { id: 'temporary-id', name: '旧名字', pages: [{ id: 'p1' }, { id: 'p2' }] },
+        document: makeDocument({ name: '旧名字', pages: [makePage(0), makePage(1)] }),
       },
     });
     assert.equal(response.status, 201);
@@ -149,7 +171,7 @@ test('项目管理接口', async (t) => {
     const second = await api('/projects', {
       method: 'POST',
       cookie: cookieA,
-      body: { name: '活动页', description: '双十一活动', document: { pages: [{ id: 'p1' }] } },
+      body: { name: '活动页', description: '双十一活动', document: makeDocument() },
     });
     assert.equal(second.status, 201);
     secondProjectId = (await second.json()).id;
@@ -208,36 +230,121 @@ test('项目管理接口', async (t) => {
     assert.equal(detail.document.name, '官网改版 2026');
   });
 
-  await t.test('保存文档自增版本并拒绝旧版本', async () => {
-    let detail = await (await api(`/projects/${projectId}`, { cookie: cookieA })).json();
-    const baseVersion = detail.version;
+  await t.test('保存文档自增版本、返回冲突版本号并强制覆盖文档 ID', async () => {
+    const detail = await (await api(`/projects/${projectId}`, { cookie: cookieA })).json();
+    const version = detail.version;
 
     const response = await api(`/projects/${projectId}/document`, {
       method: 'PUT',
       cookie: cookieA,
       body: {
-        document: { ...detail.document, pages: [{ id: 'p1' }, { id: 'p2' }, { id: 'p3' }] },
-        baseVersion,
+        document: { ...detail.document, pages: [makePage(0), makePage(1), makePage(2)] },
+        version,
       },
     });
     assert.equal(response.status, 200);
     const saved = await response.json();
-    assert.equal(saved.version, baseVersion + 1);
+    assert.equal(saved.version, version + 1);
     assert.equal(saved.pageCount, 3);
 
     const conflict = await api(`/projects/${projectId}/document`, {
       method: 'PUT',
       cookie: cookieA,
-      body: { document: detail.document, baseVersion },
+      body: { document: detail.document, version },
     });
     assert.equal(conflict.status, 409);
+    const conflictBody = await conflict.json();
+    assert.equal(conflictBody.error, 'VERSION_CONFLICT');
+    assert.equal(conflictBody.currentVersion, version + 1);
 
+    // 用 409 返回的当前版本覆盖保存应当成功。
+    const retry = await api(`/projects/${projectId}/document`, {
+      method: 'PUT',
+      cookie: cookieA,
+      body: { document: detail.document, version: conflictBody.currentVersion },
+    });
+    assert.equal(retry.status, 200);
+    const retried = await retry.json();
+
+    // 文档 ID 与路径不一致时按路径强制覆盖，不拒绝请求。
     const mismatch = await api(`/projects/${projectId}/document`, {
       method: 'PUT',
       cookie: cookieA,
-      body: { document: { ...detail.document, id: randomUUID() }, baseVersion: baseVersion + 1 },
+      body: {
+        document: { ...detail.document, id: randomUUID(), name: '伪造名称' },
+        version: retried.version,
+      },
     });
-    assert.equal(mismatch.status, 400);
+    assert.equal(mismatch.status, 200);
+    const refreshed = await (await api(`/projects/${projectId}`, { cookie: cookieA })).json();
+    assert.equal(refreshed.document.id, projectId);
+    assert.equal(refreshed.document.name, '官网改版 2026');
+  });
+
+  await t.test('非法文档结构返回 422 与精确路径', async () => {
+    const detail = await (await api(`/projects/${projectId}`, { cookie: cookieA })).json();
+
+    const wrongSchema = await api(`/projects/${projectId}/document`, {
+      method: 'PUT',
+      cookie: cookieA,
+      body: { document: { ...detail.document, version: 2 }, version: detail.version },
+    });
+    assert.equal(wrongSchema.status, 422);
+    const wrongSchemaBody = await wrongSchema.json();
+    assert.equal(wrongSchemaBody.error, 'INVALID_DOCUMENT');
+    assert.equal(wrongSchemaBody.path, 'document.version');
+
+    const missingRoot = await api(`/projects/${projectId}/document`, {
+      method: 'PUT',
+      cookie: cookieA,
+      body: {
+        document: { ...detail.document, pages: [{ ...detail.document.pages[0], root: null }] },
+        version: detail.version,
+      },
+    });
+    assert.equal(missingRoot.status, 422);
+    const missingRootBody = await missingRoot.json();
+    assert.equal(missingRootBody.error, 'INVALID_DOCUMENT');
+    assert.equal(missingRootBody.path, 'document.pages[0].root');
+
+    const missingVersion = await api(`/projects/${projectId}/document`, {
+      method: 'PUT',
+      cookie: cookieA,
+      body: { document: detail.document },
+    });
+    assert.equal(missingVersion.status, 400);
+    assert.equal((await missingVersion.json()).error, 'INVALID_BODY');
+  });
+
+  await t.test('保存他人或回收站中的项目返回 404', async () => {
+    const detail = await (await api(`/projects/${projectId}`, { cookie: cookieA })).json();
+
+    const otherOwner = await api(`/projects/${projectId}/document`, {
+      method: 'PUT',
+      cookie: cookieB,
+      body: { document: detail.document, version: detail.version },
+    });
+    assert.equal(otherOwner.status, 404);
+    assert.equal((await otherOwner.json()).error, 'NOT_FOUND');
+
+    await api(`/projects/${secondProjectId}`, { method: 'DELETE', cookie: cookieA });
+    const trashed = await api(`/projects/${secondProjectId}/document`, {
+      method: 'PUT',
+      cookie: cookieA,
+      body: { document: makeDocument(), version: 1 },
+    });
+    assert.equal(trashed.status, 404);
+    await api(`/projects/${secondProjectId}/restore`, { method: 'POST', cookie: cookieA });
+  });
+
+  await t.test('并发相同版本保存只有一个成功', async () => {
+    const detail = await (await api(`/projects/${projectId}`, { cookie: cookieA })).json();
+    const body = { document: detail.document, version: detail.version };
+    const responses = await Promise.all([
+      api(`/projects/${projectId}/document`, { method: 'PUT', cookie: cookieA, body }),
+      api(`/projects/${projectId}/document`, { method: 'PUT', cookie: cookieA, body }),
+    ]);
+    assert.deepEqual(responses.map(({ status }) => status).sort(), [200, 409]);
   });
 
   await t.test('保存时使用项目行名称覆盖文档名称', async () => {
@@ -245,7 +352,7 @@ test('项目管理接口', async (t) => {
     const response = await api(`/projects/${projectId}/document`, {
       method: 'PUT',
       cookie: cookieA,
-      body: { document: { ...detail.document, name: '伪造名称' }, baseVersion: detail.version },
+      body: { document: { ...detail.document, name: '伪造名称' }, version: detail.version },
     });
     assert.equal(response.status, 200);
 
@@ -271,7 +378,7 @@ test('项目管理接口', async (t) => {
     const saveCopy = await api(`/projects/${copy.id}/document`, {
       method: 'PUT',
       cookie: cookieA,
-      body: { document: { ...copy.document, pages: [] }, baseVersion: copy.version },
+      body: { document: { ...copy.document, pages: [] }, version: copy.version },
     });
     assert.equal(saveCopy.status, 200);
 
@@ -339,5 +446,6 @@ test('项目管理接口', async (t) => {
     assert.equal(response.status, 413);
     const body = await response.json();
     assert.equal(body.statusCode, 413);
+    assert.equal(body.error, 'DOCUMENT_TOO_LARGE');
   });
 });

@@ -165,12 +165,13 @@ test('邮箱注册和 PostgreSQL 会话', async (t) => {
     assert.match(rows[0].password_hash, /^\$argon2id\$/);
   });
 
-  await t.test('登录失败响应一致，成功登录后可查询当前用户', async () => {
+  await t.test('登录失败区分未注册和密码错误，成功登录后可查询当前用户', async () => {
     const unknownUser = await login({ email: `unknown-${email}`, password });
     const wrongPassword = await login({ email, password: 'wrong password' });
     assert.equal(unknownUser.status, 401);
     assert.equal(wrongPassword.status, 401);
-    assert.deepEqual(await unknownUser.json(), await wrongPassword.json());
+    assert.equal((await unknownUser.json()).message, '该邮箱未注册，请先注册');
+    assert.equal((await wrongPassword.json()).message, '密码错误');
 
     const response = await login({ email: email.toUpperCase(), password });
     assert.equal(response.status, 200);

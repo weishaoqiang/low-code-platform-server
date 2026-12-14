@@ -1,7 +1,9 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { DatabaseService } from '../database';
 import { Prisma } from '../generated/prisma/client';
+import { validateProjectDocument } from './projectDocument';
+import { projectNotFound, projectVersionConflict } from './projectsErrors';
 import {
   CreateProjectDto,
   DuplicateProjectDto,
@@ -34,6 +36,8 @@ const summarySelect = {
 
 @Injectable()
 export class ProjectsService {
+  private readonly logger = new Logger(ProjectsService.name);
+
   constructor(private readonly database: DatabaseService) {}
 
   /** 项目列表：支持视图、搜索、排序和分页。 */
@@ -85,8 +89,9 @@ export class ProjectsService {
 
   /** 新建项目，导入复用同一入口。 */
   async create(userId: string, dto: CreateProjectDto): Promise<ProjectDetail> {
+    // 导入的文档同样要求结构合法，避免脏数据入库后无法保存。
+    const { pageCount } = validateProjectDocument(dto.document);
     const projectId = randomUUID();
-    const pageCount = countPages(dto.document);
     const project = await this.database.client.project.create({
       data: {
         projectId,
@@ -112,26 +117,34 @@ export class ProjectsService {
     projectId: string,
     dto: SaveProjectDocumentDto,
   ): Promise<SaveProjectDocumentResult> {
+    // 先做结构校验，非法文档不进入事务。
+    const { pageCount } = validateProjectDocument(dto.document);
     if (dto.document.id !== projectId) {
-      throw new BadRequestException('文档 ID 与项目 ID 不一致');
-    }
-    const pageCount = countPages(dto.document);
-
-    // 只读取名称，避免自动保存时把整个 document 读出来。
-    const existing = await this.database.client.project.findFirst({
-      where: { projectId, ownerId: userId, deletedAt: null },
-      select: { name: true },
-    });
-    if (!existing) {
-      throw new NotFoundException('项目不存在或已删除');
+      // 路径是唯一事实源，文档 ID 不一致时强制覆盖，只留排查线索。
+      this.logger.warn(`文档 ID 与项目不一致，已按路径覆盖: projectId=${projectId}`);
     }
 
-    try {
-      const saved = await this.database.client.project.update({
-        where: { projectId, ownerId: userId, deletedAt: null, version: dto.baseVersion },
+    return this.database.client.$transaction(async (transaction) => {
+      // 行锁内比对版本，保证返回的 currentVersion 不会读到过期值。
+      const rows = await transaction.$queryRaw<{ version: number; name: string }[]>`
+        SELECT version, name FROM projects
+        WHERE project_id = CAST(${projectId} AS uuid)
+          AND owner_id = CAST(${userId} AS uuid)
+          AND deleted_at IS NULL
+        FOR UPDATE`;
+      const current = rows[0];
+      if (!current) {
+        throw projectNotFound();
+      }
+      if (current.version !== dto.version) {
+        throw projectVersionConflict(current.version);
+      }
+
+      const saved = await transaction.project.update({
+        where: { projectId },
         data: {
           // 文档内的名称始终以项目行为准，避免重命名后被旧文档覆盖。
-          document: buildDocument(dto.document, projectId, existing.name) as Prisma.InputJsonValue,
+          document: buildDocument(dto.document, projectId, current.name) as Prisma.InputJsonValue,
           pageCount,
           version: { increment: 1 },
         },
@@ -142,19 +155,7 @@ export class ProjectsService {
         updatedAt: saved.updatedAt.toISOString(),
         pageCount: saved.pageCount,
       };
-    } catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
-        const current = await this.database.client.project.findFirst({
-          where: { projectId, ownerId: userId, deletedAt: null },
-          select: { version: true },
-        });
-        if (!current) {
-          throw new NotFoundException('项目不存在或已删除');
-        }
-        throw new ConflictException('项目已在其他窗口更新，请刷新后重试');
-      }
-      throw error;
-    }
+    });
   }
 
   /** 重命名、修改描述、收藏。 */
@@ -223,7 +224,7 @@ export class ProjectsService {
         name,
         description: source.description,
         document: document as Prisma.InputJsonValue,
-        pageCount: countPages(document),
+        pageCount: validateProjectDocument(document).pageCount,
         coverUrl: source.coverUrl,
       },
     });
@@ -309,18 +310,6 @@ export class ProjectsService {
         return { updatedAt: query.order };
     }
   }
-}
-
-/** 计算页数；pages 缺省按 0 处理，存在但不是数组时拒绝。 */
-function countPages(document: Record<string, unknown>): number {
-  const pages = document.pages;
-  if (pages === undefined) {
-    return 0;
-  }
-  if (!Array.isArray(pages)) {
-    throw new BadRequestException('项目文档 pages 必须是数组');
-  }
-  return pages.length;
 }
 
 /** 强制文档内的 id 和 name 与项目行一致。 */

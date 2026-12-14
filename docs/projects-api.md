@@ -218,7 +218,7 @@ export class SaveProjectDocumentDto {
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  baseVersion!: number;
+  version!: number;
 }
 ```
 
@@ -431,47 +431,51 @@ app.use(json({ limit: '5mb' }));
 ```json
 {
   "document": {
+    "version": 1,
     "id": "0d7f5c1e-2d8f-4a3c-9f5e-1a2b3c4d5e6f",
     "name": "官网改版",
     "pages": []
   },
-  "baseVersion": 7
+  "version": 7
 }
 ```
 
 **规则**
 
-- `document.id` 必须等于路径参数 `projectId`，否则 `400`
-- `baseVersion` 必传
-- 仅允许保存未删除、属于当前用户的项目
+- `document` 通过服务端结构校验（`document.version === 1`、`pages` 及节点树合法），失败返回 `422 INVALID_DOCUMENT` 并带 `path`
+- `document.id` 与路径不一致时以路径为准强制覆盖，返回 `200`
+- `document.name` 始终覆盖为项目名
+- `version` 必传
+- 仅允许保存未删除、属于当前用户的项目，否则 `404`
 - `pageCount = document.pages.length`
 - 成功后 `version + 1`，更新 `updatedAt`
-- 文档超过 5MB 返回 `413`
+- 文档超过 5MB 返回 `413 DOCUMENT_TOO_LARGE`
 
 **乐观锁**
 
-使用 `updateMany` 条件更新：
+版本比对与自增在同一事务内完成，通过行锁串行化同一项目的并发保存：
 
 ```ts
-const result = await prisma.project.updateMany({
-  where: {
-    projectId,
-    ownerId,
-    deletedAt: null,
-    version: baseVersion,
-  },
-  data: {
-    document,
-    pageCount,
-    version: { increment: 1 },
-  },
+await prisma.$transaction(async (tx) => {
+  const rows = await tx.$queryRaw`
+    SELECT version, name FROM projects
+    WHERE project_id = CAST(${projectId} AS uuid)
+      AND owner_id = CAST(${userId} AS uuid)
+      AND deleted_at IS NULL
+    FOR UPDATE`;
+  if (rows.length === 0) throw notFound();              // 404
+  if (rows[0].version !== dto.version) {
+    throw versionConflict(rows[0].version);              // 409 + currentVersion
+  }
+  await tx.project.update({
+    where: { projectId },
+    data: { document, pageCount, version: { increment: 1 } },
+  });
 });
 ```
 
-- `result.count === 1`：成功
-- `result.count === 0`：再查一次项目
-  - 项目不存在、已删除、无权限：`404`
-  - 项目存在但 `version !== baseVersion`：`409`，提示“项目已在其他窗口更新，请刷新后重试”
+- 未命中行：项目不存在、已删除、无权限，统一 `404`
+- 版本不一致：`409`，响应带 `currentVersion`
 
 **响应 200**
 
@@ -480,6 +484,17 @@ const result = await prisma.project.updateMany({
   "version": 8,
   "updatedAt": "2026-12-13T10:05:00.000Z",
   "pageCount": 8
+}
+```
+
+**响应 409**
+
+```json
+{
+  "statusCode": 409,
+  "error": "VERSION_CONFLICT",
+  "message": "项目已在其他窗口保存，当前版本为 8",
+  "currentVersion": 8
 }
 ```
 
@@ -673,8 +688,9 @@ export class ProjectsController {
 - 登录后默认进入 `/projects`
 - 项目列表使用摘要接口，不加载 `document`
 - 打开项目进入 `/editor/:projectId`，先 `GET /projects/:projectId`
-- 编辑器自动保存 800–1500ms 防抖，携带 `baseVersion`
-- 保存返回 `409` 时提示用户刷新，不直接覆盖
+- 编辑器自动保存 800–1500ms 防抖，携带 `version`
+- 保存返回 `409` 时读取 `currentVersion`，由用户选择覆盖或加载最新
+- 保存返回 `422` 时展示 `message`，开发期可参考 `path`
 - 导入 JSON 后调用 `POST /projects`，忽略文件里的原 ID
 - 导出直接使用 `GET /projects/:projectId` 返回的 `document`
 
@@ -685,7 +701,7 @@ export class ProjectsController {
 3. 搜索名称和描述都能命中，清空搜索恢复原列表
 4. `view=recent` 按更新时间倒序，`view=favorites` 只返回收藏项目
 5. 编辑器保存后 `version` 自增，`updatedAt` 更新
-6. 用旧 `baseVersion` 保存返回 `409`
+6. 用旧 `version` 保存返回 `409`，响应含 `currentVersion`
 7. 删除项目后进入回收站，列表普通视图不可见
 8. 恢复后重新出现在普通列表
 9. 复制项目生成新 ID，文档内容一致，修改副本不影响原项目

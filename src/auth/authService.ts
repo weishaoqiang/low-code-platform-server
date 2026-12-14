@@ -1,6 +1,5 @@
-import { ConflictException, Injectable, OnModuleInit, UnauthorizedException } from '@nestjs/common';
+import { ConflictException, Injectable, UnauthorizedException } from '@nestjs/common';
 import { Algorithm, hash, verify } from '@node-rs/argon2';
-import { randomBytes } from 'node:crypto';
 import { DatabaseService } from '../database';
 import { Prisma } from '../generated/prisma/client';
 import { LoginDto, RegisterDto } from './authDto';
@@ -14,14 +13,8 @@ export interface AuthUser {
 }
 
 @Injectable()
-export class AuthService implements OnModuleInit {
-  private dummyPasswordHash!: string;
-
+export class AuthService {
   constructor(private readonly database: DatabaseService) {}
-
-  async onModuleInit(): Promise<void> {
-    this.dummyPasswordHash = await hash(randomBytes(32), hashOptions);
-  }
 
   async register(credentials: RegisterDto): Promise<AuthUser> {
     const passwordHash = await hash(credentials.password, hashOptions);
@@ -43,10 +36,12 @@ export class AuthService implements OnModuleInit {
       where: { email: credentials.email },
       select: { ...userFields, passwordHash: true },
     });
-    // 对不存在的账号也做一次同等成本的校验，统一登录失败的表现。
-    const matches = await verify(user?.passwordHash ?? this.dummyPasswordHash, credentials.password);
-    if (!user || !matches) {
-      throw new UnauthorizedException('邮箱或密码错误');
+    // 账号不存在时明确提示注册，避免用户误以为是密码输错。
+    if (!user) {
+      throw new UnauthorizedException('该邮箱未注册，请先注册');
+    }
+    if (!(await verify(user.passwordHash, credentials.password))) {
+      throw new UnauthorizedException('密码错误');
     }
     return { userId: user.userId, email: user.email };
   }

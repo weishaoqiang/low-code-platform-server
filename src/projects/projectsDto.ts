@@ -73,10 +73,11 @@ export class SaveProjectDocumentDto {
   @IsObject({ message: '项目文档格式不正确' })
   document!: Record<string, unknown>;
 
+  /** 前端打开项目时拿到的版本号，用于乐观锁比对。 */
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  baseVersion!: number;
+  version!: number;
 }
 
 export class UpdateProjectDto {

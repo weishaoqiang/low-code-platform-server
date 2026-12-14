@@ -74,7 +74,7 @@
             "schema": { "$ref": "#/definitions/User" }
           },
           "400": { "$ref": "#/responses/BadRequest" },
-          "401": { "description": "邮箱或密码错误", "schema": { "$ref": "#/definitions/Error" } },
+          "401": { "description": "登录失败：邮箱未注册（message 为“该邮箱未注册，请先注册”）或密码错误（message 为“密码错误”）", "schema": { "$ref": "#/definitions/Error" } },
           "403": { "$ref": "#/responses/ForbiddenOrigin" },
           "429": { "$ref": "#/responses/RateLimited" }
         }
@@ -141,7 +141,8 @@
           "400": { "$ref": "#/responses/BadRequest" },
           "401": { "$ref": "#/responses/Unauthorized" },
           "403": { "$ref": "#/responses/ForbiddenOrigin" },
-          "413": { "$ref": "#/responses/PayloadTooLarge" }
+          "413": { "$ref": "#/responses/PayloadTooLarge" },
+          "422": { "$ref": "#/responses/InvalidDocument" }
         }
       }
     },
@@ -209,7 +210,7 @@
         "tags": ["项目"],
         "operationId": "saveProjectDocument",
         "summary": "保存项目文档",
-        "description": "使用 baseVersion 做乐观锁。document.id 必须等于路径中的 projectId，服务端会强制 document.name 与项目名一致。",
+        "description": "使用 version 做乐观锁，版本不匹配返回 409 并携带 currentVersion。document.id 与路径不一致时以路径为准强制覆盖；document.name 始终以项目名为准。文档结构不合法返回 422。",
         "parameters": [
           { "$ref": "#/parameters/ProjectId" },
           { "$ref": "#/parameters/Origin" },
@@ -221,8 +222,9 @@
           "401": { "$ref": "#/responses/Unauthorized" },
           "403": { "$ref": "#/responses/ForbiddenOrigin" },
           "404": { "$ref": "#/responses/NotFound" },
-          "409": { "$ref": "#/responses/Conflict" },
-          "413": { "$ref": "#/responses/PayloadTooLarge" }
+          "409": { "$ref": "#/responses/VersionConflict" },
+          "413": { "$ref": "#/responses/PayloadTooLarge" },
+          "422": { "$ref": "#/responses/InvalidDocument" }
         }
       }
     },
@@ -306,7 +308,9 @@
     "ForbiddenOrigin": { "description": "Origin 缺失或不匹配", "schema": { "$ref": "#/definitions/Error" } },
     "NotFound": { "description": "资源不存在、已删除或无权限", "schema": { "$ref": "#/definitions/Error" } },
     "Conflict": { "description": "版本冲突或状态不允许", "schema": { "$ref": "#/definitions/Error" } },
-    "PayloadTooLarge": { "description": "请求体超过 5MB", "schema": { "$ref": "#/definitions/Error" } },
+    "VersionConflict": { "description": "版本冲突，响应包含当前版本号", "schema": { "$ref": "#/definitions/VersionConflictError" } },
+    "InvalidDocument": { "description": "文档结构非法，响应包含出错字段路径", "schema": { "$ref": "#/definitions/InvalidDocumentError" } },
+    "PayloadTooLarge": { "description": "请求体超过 5MB，error 为 DOCUMENT_TOO_LARGE", "schema": { "$ref": "#/definitions/Error" } },
     "RateLimited": { "description": "请求过于频繁", "schema": { "$ref": "#/definitions/Error" } }
   },
   "definitions": {
@@ -392,16 +396,16 @@
       "properties": {
         "name": { "type": "string", "minLength": 1, "maxLength": 80 },
         "description": { "type": "string", "maxLength": 500, "description": "空字符串按 null 保存。" },
-        "document": { "type": "object", "description": "完整项目 JSON；pages 存在时必须是数组。" }
+        "document": { "type": "object", "description": "完整项目 JSON；要求 document.version 为 1，pages 及节点树结构合法。" }
       }
     },
     "SaveProjectDocumentRequest": {
       "type": "object",
-      "required": ["document", "baseVersion"],
+      "required": ["document", "version"],
       "additionalProperties": false,
       "properties": {
-        "document": { "type": "object", "description": "document.id 必须等于路径中的 projectId。" },
-        "baseVersion": { "type": "integer", "minimum": 1, "description": "客户端当前版本号，用于乐观锁。" }
+        "document": { "type": "object", "description": "完整项目 JSON，要求 document.version 为 1；document.id 不一致时按路径强制覆盖。" },
+        "version": { "type": "integer", "minimum": 1, "description": "客户端当前版本号，用于乐观锁。" }
       }
     },
     "SaveProjectDocumentResult": {
@@ -436,7 +440,27 @@
       "properties": {
         "statusCode": { "type": "integer" },
         "message": { "type": "string" },
-        "error": { "type": "string" }
+        "error": { "type": "string", "description": "机器可读错误码，如 INVALID_BODY、UNAUTHORIZED、NOT_FOUND。" }
+      }
+    },
+    "VersionConflictError": {
+      "type": "object",
+      "required": ["statusCode", "error", "message", "currentVersion"],
+      "properties": {
+        "statusCode": { "type": "integer", "enum": [409] },
+        "error": { "type": "string", "enum": ["VERSION_CONFLICT"] },
+        "message": { "type": "string" },
+        "currentVersion": { "type": "integer", "minimum": 1, "description": "服务端当前版本号，可直接用于覆盖重试。" }
+      }
+    },
+    "InvalidDocumentError": {
+      "type": "object",
+      "required": ["statusCode", "error", "message", "path"],
+      "properties": {
+        "statusCode": { "type": "integer", "enum": [422] },
+        "error": { "type": "string", "enum": ["INVALID_DOCUMENT"] },
+        "message": { "type": "string" },
+        "path": { "type": "string", "description": "出错字段路径，如 document.pages[0].root。" }
       }
     },
     "ValidationError": {
