@@ -24,7 +24,17 @@ pnpm build
 pnpm start
 ```
 
-把 `APP_ORIGIN` 设为浏览器看到的前端来源。前端开发服务器可以代理 `/auth` 和 `/projects` 到后台。生产环境使用 HTTPS。由反向代理终止 TLS 时，按实际拓扑配置 `TRUST_PROXY_HOPS`，并限制后台的直接访问。
+仅当 `NODE_ENV=development` 时，允许任意来源携带凭据跨域访问，写请求也跳过来源校验。仅在隔离的本地环境使用此配置。开发时仍需填写有效的 `APP_ORIGIN`，其协议决定 Cookie 的 Secure 属性。浏览器仍会执行 SameSite 限制。
+
+其他环境将 `APP_ORIGIN` 设为浏览器看到的前端来源。前端开发服务器可以代理 `/auth` 和 `/projects` 到后台。生产环境使用 HTTPS。由反向代理终止 TLS 时，按实际拓扑配置 `TRUST_PROXY_HOPS`，并限制后台的直接访问。
+
+## 静态部署包导出
+
+首次使用或更新运行时后，在后端目录执行 `pnpm export:template`。构建机需有已安装依赖的前端仓库，默认读取 `../no-code-platform-v2`，可通过 `EXPORT_EDITOR_DIR` 指定。构建会生成带 SHA-256 版本的模板和配套校验器。部署时把 `.exports/templates` 整体复制到服务端，并保留未完成任务使用的版本。通过 `EXPORT_STORAGE` 可更换私有存储根目录，仅允许受信任的构建流程发布模板。
+
+登录后向 `POST /projects/{projectId}/exports/preflight` 提交保存版本 `version`、业务环境 `environmentId` 和可选的 `deploymentOrigin`。纯静态项目只需版本。检查通过后带上返回的 `templateVersion`，向 `POST /projects/{projectId}/exports` 提交相同参数和 UUID 请求头 `Idempotency-Key`。重试沿用原键。轮询 `Location`，成功后从 `artifact.downloadUrl` 下载 ZIP。
+
+首版采用单实例执行器和持久化本地目录。每用户最多 3 个排队或执行中任务，ZIP 上限 64 MiB，内嵌本地图片原始大小合计上限 24 MiB。产物保留 24 小时，终态任务及幂等记录保留 7 天。重启后继续排队任务，中断任务标为失败，可使用新键重新导出。
 
 ## 联调和测试
 

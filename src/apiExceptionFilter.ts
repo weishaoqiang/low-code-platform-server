@@ -7,6 +7,10 @@ const knownErrorCodes = new Set<string>([
   ...Object.values(PROJECT_ERROR_CODES),
   'FORBIDDEN',
   'CONFLICT',
+  'IDEMPOTENCY_CONFLICT',
+  'TEMPLATE_CHANGED',
+  'EXPORT_FAILED',
+  'EXPORT_NOT_READY',
 ]);
 
 /** 状态码到默认错误码的兜底映射。 */

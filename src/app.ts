@@ -26,6 +26,11 @@ export async function createApp(): Promise<NestExpressApplication> {
 
   app.set('trust proxy', config.trustProxyHops);
   app.disable('x-powered-by');
+  const isDevelopment = process.env.NODE_ENV === 'development';
+  if (isDevelopment) {
+    // 携带会话 Cookie 时，浏览器要求返回具体的请求来源。
+    app.enableCors({ origin: true, credentials: true, exposedHeaders: ['Location', 'Retry-After', 'Content-Disposition'] });
+  }
   app.useBodyParser('json', { limit: jsonBodyLimit });
   // body-parser 的超限错误不是 HttpException，需要显式转换成 413。
   app.use(((error: unknown, _request: Request, response: Response, next: NextFunction) => {
@@ -41,7 +46,7 @@ export async function createApp(): Promise<NestExpressApplication> {
   });
   app.use((request: Request, response: Response, next: NextFunction) => {
     // 同源浏览器写请求携带 Origin，来源不符时在创建会话前拒绝。
-    if (!safeMethods.has(request.method) && request.get('Origin') !== config.origin) {
+    if (!isDevelopment && !safeMethods.has(request.method) && request.get('Origin') !== config.origin) {
       response.status(403).json({ statusCode: 403, error: 'FORBIDDEN', message: '请求来源不受信任' });
       return;
     }

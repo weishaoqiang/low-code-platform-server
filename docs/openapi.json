@@ -8,8 +8,67 @@
   "basePath": "/",
   "consumes": ["application/json"],
   "produces": ["application/json"],
-  "tags": [{ "name": "认证" }, { "name": "项目" }],
+  "tags": [{ "name": "认证" }, { "name": "项目" }, { "name": "静态导出" }],
   "paths": {
+    "/projects/{projectId}/exports/preflight": {
+      "post": {
+        "tags": ["静态导出"], "operationId": "preflightExport", "summary": "检查发布配置和资源",
+        "parameters": [
+          { "$ref": "#/parameters/ProjectId" }, { "$ref": "#/parameters/Origin" },
+          { "name": "body", "in": "body", "required": true, "schema": { "$ref": "#/definitions/ExportOptions" } }
+        ],
+        "responses": {
+          "200": { "description": "检查结果，阻断时 canExport 为 false", "schema": { "$ref": "#/definitions/ExportReport" } },
+          "400": { "$ref": "#/responses/BadRequest" }, "401": { "$ref": "#/responses/Unauthorized" },
+          "403": { "$ref": "#/responses/ForbiddenOrigin" }, "404": { "$ref": "#/responses/NotFound" },
+          "409": { "$ref": "#/responses/VersionConflict" }
+        }
+      }
+    },
+    "/projects/{projectId}/exports": {
+      "post": {
+        "tags": ["静态导出"], "operationId": "createExport", "summary": "提交静态导出任务",
+        "parameters": [
+          { "$ref": "#/parameters/ProjectId" }, { "$ref": "#/parameters/Origin" },
+          { "name": "Idempotency-Key", "in": "header", "required": true, "type": "string", "format": "uuid" },
+          { "name": "body", "in": "body", "required": true, "schema": { "allOf": [
+            { "$ref": "#/definitions/ExportOptions" },
+            { "type": "object", "required": ["templateVersion"], "properties": { "templateVersion": { "type": "string" } } }
+          ] } }
+        ],
+        "responses": {
+          "202": { "description": "已受理或返回原任务", "headers": { "Location": { "type": "string" } }, "schema": { "$ref": "#/definitions/ExportJob" } },
+          "400": { "$ref": "#/responses/BadRequest" }, "401": { "$ref": "#/responses/Unauthorized" },
+          "403": { "$ref": "#/responses/ForbiddenOrigin" }, "404": { "$ref": "#/responses/NotFound" },
+          "409": { "description": "VERSION_CONFLICT、TEMPLATE_CHANGED 或 IDEMPOTENCY_CONFLICT", "schema": { "$ref": "#/definitions/ExportError" } },
+          "422": { "description": "EXPORT_BLOCKED", "schema": { "$ref": "#/definitions/ExportError" } },
+          "429": { "description": "EXPORT_LIMIT_REACHED", "headers": { "Retry-After": { "type": "integer" } } }
+        }
+      }
+    },
+    "/projects/{projectId}/exports/{exportId}": {
+      "get": {
+        "tags": ["静态导出"], "operationId": "getExport", "summary": "查询任务进度及下载信息",
+        "parameters": [{ "$ref": "#/parameters/ProjectId" }, { "$ref": "#/parameters/ExportId" }],
+        "responses": {
+          "200": { "description": "任务状态", "schema": { "$ref": "#/definitions/ExportJob" } },
+          "401": { "$ref": "#/responses/Unauthorized" }, "404": { "$ref": "#/responses/NotFound" }
+        }
+      }
+    },
+    "/projects/{projectId}/exports/{exportId}/download": {
+      "get": {
+        "tags": ["静态导出"], "operationId": "downloadExport", "summary": "下载静态部署包",
+        "produces": ["application/zip", "application/json"],
+        "parameters": [{ "$ref": "#/parameters/ProjectId" }, { "$ref": "#/parameters/ExportId" }],
+        "responses": {
+          "200": { "description": "静态部署包", "schema": { "type": "file" } },
+          "401": { "$ref": "#/responses/Unauthorized" }, "404": { "$ref": "#/responses/NotFound" },
+          "409": { "description": "EXPORT_NOT_READY 或 EXPORT_FAILED", "schema": { "$ref": "#/definitions/Error" } },
+          "410": { "description": "EXPORT_EXPIRED", "schema": { "$ref": "#/definitions/Error" } }
+        }
+      }
+    },
     "/auth/captcha": {
       "get": {
         "tags": ["认证"],
@@ -286,6 +345,7 @@
     }
   },
   "parameters": {
+    "ExportId": { "name": "exportId", "in": "path", "required": true, "type": "string", "format": "uuid" },
     "Origin": {
       "name": "Origin",
       "in": "header",
@@ -314,6 +374,50 @@
     "RateLimited": { "description": "请求过于频繁", "schema": { "$ref": "#/definitions/Error" } }
   },
   "definitions": {
+    "ExportOptions": {
+      "type": "object", "required": ["version"],
+      "properties": {
+        "version": { "type": "integer", "minimum": 1 },
+        "environmentId": { "type": "string", "description": "使用业务接口时必填" },
+        "deploymentOrigin": { "type": "string", "example": "https://merchant.example.com" }
+      }
+    },
+    "ExportIssues": {
+      "type": "array", "items": { "type": "object", "properties": {
+        "code": { "type": "string" }, "message": { "type": "string" },
+        "severity": { "type": "string", "enum": ["error", "warning"] },
+        "location": { "type": "object", "additionalProperties": { "type": "string" } }
+      } }
+    },
+    "ExportError": {
+      "allOf": [{ "$ref": "#/definitions/Error" }, { "type": "object", "properties": {
+        "currentVersion": { "type": "integer" }, "currentTemplateVersion": { "type": "string" },
+        "issues": { "$ref": "#/definitions/ExportIssues" }
+      } }]
+    },
+    "ExportReport": {
+      "type": "object", "properties": {
+        "projectVersion": { "type": "integer" }, "templateVersion": { "type": "string" },
+        "environmentId": { "type": "string" }, "canExport": { "type": "boolean" },
+        "issues": { "$ref": "#/definitions/ExportIssues" }
+      }
+    },
+    "ExportJob": {
+      "type": "object", "properties": {
+        "id": { "type": "string", "format": "uuid" }, "projectVersion": { "type": "integer" },
+        "templateVersion": { "type": "string" }, "environmentId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }, "finishedAt": { "type": "string", "format": "date-time" },
+        "status": { "type": "string", "enum": ["queued", "running", "succeeded", "failed"] },
+        "stage": { "type": "string", "enum": ["validating", "collecting_assets", "packaging", "publishing", "complete"] },
+        "failure": { "type": "object", "properties": {
+          "code": { "type": "string" }, "message": { "type": "string" }, "stage": { "type": "string" }
+        } },
+        "artifact": { "type": "object", "properties": {
+          "fileName": { "type": "string" }, "sizeBytes": { "type": "integer" }, "sha256": { "type": "string" },
+          "expiresAt": { "type": "string", "format": "date-time" }, "downloadUrl": { "type": "string" }
+        } }
+      }
+    },
     "RegisterRequest": {
       "type": "object",
       "required": ["email", "password", "captcha"],

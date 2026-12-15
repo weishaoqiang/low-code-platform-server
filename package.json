@@ -5,6 +5,7 @@
   "packageManager": "pnpm@11.25.0",
   "engines": { "node": ">=24" },
   "scripts": {
+    "export:template": "node scripts/export-template.mjs",
     "build": "prisma generate && tsc -p tsconfig.json",
     "db:migrate": "prisma migrate deploy",
     "start": "node dist/main.js",

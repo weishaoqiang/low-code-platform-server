@@ -33,10 +33,38 @@ model Project {
   updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
   deletedAt   DateTime? @map("deleted_at") @db.Timestamptz(3)
   owner       User      @relation(fields: [ownerId], references: [userId], onDelete: Cascade)
+  exports     ExportJob[]
 
   @@index([ownerId, deletedAt, updatedAt])
   @@index([ownerId, isFavorite])
   @@map("projects")
+}
+
+model ExportJob {
+  id               String    @id @default(uuid()) @db.Uuid
+  projectId        String    @db.Uuid
+  project          Project   @relation(fields: [projectId], references: [projectId], onDelete: Cascade)
+  userId           String    @db.Uuid
+  key              String    @db.Uuid
+  projectVersion   Int
+  templateVersion  String
+  environmentId    String?
+  deploymentOrigin String?
+  snapshot         Json?
+  status           String    @default("queued")
+  stage            String?
+  failureCode      String?
+  fileName         String
+  sizeBytes        Int?
+  sha256           String?
+  createdAt        DateTime  @default(now()) @db.Timestamptz(3)
+  finishedAt       DateTime? @db.Timestamptz(3)
+  expiresAt        DateTime? @db.Timestamptz(3)
+
+  @@unique([userId, projectId, key])
+  @@index([status, createdAt])
+  @@index([finishedAt])
+  @@map("export_jobs")
 }
 
 model Session {

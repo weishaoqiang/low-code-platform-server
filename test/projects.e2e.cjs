@@ -54,8 +54,9 @@ test('项目管理接口', async (t) => {
   });
 
   /** 统一拼接请求地址并携带 Origin 与 Cookie。 */
-  function api(path, { method = 'GET', body, cookie, requestOrigin = origin } = {}) {
+  function api(path, { method = 'GET', body, cookie, requestOrigin = origin, key } = {}) {
     const headers = {};
+    if (key) headers['Idempotency-Key'] = key;
     if (requestOrigin) headers.Origin = requestOrigin;
     if (cookie) headers.Cookie = cookie;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -427,6 +428,79 @@ test('项目管理接口', async (t) => {
       cookie: cookieA,
     });
     assert.equal(again.status, 404);
+  });
+
+  await t.test('导出任务固定快照、并发幂等、授权下载及过期', async (t) => {
+    const { currentVersion } = require('../dist/exports/template');
+    if (!await currentVersion()) return t.skip('需先运行 npm run export:template');
+    const page = makePage();
+    page.folderId = null;
+    page.root.placement = null;
+    page.root.width = 1280;
+    page.root.height = 720;
+    const document = makeDocument({ pages: [page] });
+    const post = (path, body, key) => api(path, { cookie: cookieA, method: 'POST', body, key });
+    const project = await (await post('/projects', { name: '中文快照', document })).json();
+    const path = '/projects/' + project.id + '/exports';
+    const report = await (await post(path + '/preflight', { version: 1 })).json();
+    assert.equal(report.canExport, true, JSON.stringify(report));
+    const body = { version: 1, templateVersion: report.templateVersion };
+    const key = randomUUID();
+    assert.equal((await post(path, body)).status, 400);
+    assert.equal((await post(path + '/preflight', { version: 1, document })).status, 400);
+    const empty = await (await post('/projects', {
+      name: '空项目', document: makeDocument({ pages: [] }),
+    })).json();
+    const emptyPath = '/projects/' + empty.id + '/exports';
+    const blocked = await post(emptyPath, body, randomUUID());
+    assert.equal(blocked.status, 422);
+    const problem = await blocked.json();
+    assert.equal(problem.error, 'EXPORT_BLOCKED');
+    assert.equal(problem.issues[0].code, 'EMPTY_PROJECT');
+    const stale = await post(path, { ...body, templateVersion: 'old' }, randomUUID());
+    assert.equal((await stale.json()).error, 'TEMPLATE_CHANGED');
+    const [first, second] = await Promise.all([post(path, body, key), post(path, body, key)]);
+    assert.equal(first.status, 202);
+    assert.equal(second.status, 202);
+    const { id } = await first.json();
+    assert.equal((await second.json()).id, id);
+    const location = first.headers.get('location');
+    assert.equal(location, path + '/' + id);
+    page.name = '后续修改';
+    const saved = await api('/projects/' + project.id + '/document', {
+      method: 'PUT', cookie: cookieA, body: { document, version: 1 },
+    });
+    assert.equal(saved.status, 200);
+    assert.equal((await (await post(path, body, key)).json()).id, id);
+    assert.equal((await (await post(path, body, randomUUID())).json()).error, 'VERSION_CONFLICT');
+    assert.equal((await (await post(path, { ...body, version: 2 }, key)).json()).error, 'IDEMPOTENCY_CONFLICT');
+    const download = location + '/download';
+    assert.equal((await api(download, { cookie: cookieB })).status, 404);
+    assert.equal((await api(emptyPath + '/' + id, { cookie: cookieA })).status, 404);
+    assert.equal((await api(location)).status, 401);
+    let job;
+    for (let n = 0; n < 100; n++) {
+      job = await (await api(location, { cookie: cookieA })).json();
+      if (['succeeded', 'failed'].includes(job.status)) break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.equal(job.status, 'succeeded', JSON.stringify(job));
+    const result = await api(download, { cookie: cookieA });
+    assert.equal(result.status, 200);
+    assert.equal(result.headers.get('content-type'), 'application/zip');
+    assert.match(result.headers.get('content-disposition'), /filename\*=UTF-8''/i);
+    const zip = Buffer.from(await result.arrayBuffer());
+    assert.equal(require('node:crypto').createHash('sha256').update(zip).digest('hex'), job.artifact.sha256);
+    assert.equal(zip.length, job.artifact.sizeBytes);
+    assert.ok(zip.includes('页面1') && !zip.includes('后续修改'));
+    assert.ok(zip.includes('manifest.json') && !zip.includes('adapter.cjs'));
+    assert.equal((await pool.query('UPDATE export_jobs SET "expiresAt" = $2 WHERE id = $1',
+      [id, new Date(Date.now() - 60000)])).rowCount, 1);
+    const expired = await (await api(location, { cookie: cookieA })).json();
+    assert.equal(expired.artifact.downloadUrl, undefined, expired.artifact.expiresAt);
+    assert.equal((await api(download, { cookie: cookieA })).status, 410);
+    await api('/projects/' + project.id, { method: 'DELETE', cookie: cookieA });
+    assert.equal((await api(location, { cookie: cookieA })).status, 404);
   });
 
   await t.test('非法项目 ID 返回 400', async () => {
